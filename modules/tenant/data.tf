@@ -1,5 +1,6 @@
 # ---------------------------------------------------------------------------
-# Storage: Firestore (alerts, cases, analyst workflow state)
+# Storage: Firestore (alerts, cases, analyst workflow state, users, audit trail)
+# Only the tenant's own service accounts can reach it: client SDK access is denied by rules.
 # ---------------------------------------------------------------------------
 resource "google_firestore_database" "main" {
   project                           = google_project.tenant.project_id
@@ -10,8 +11,16 @@ resource "google_firestore_database" "main" {
   app_engine_integration_mode       = "DISABLED"
   point_in_time_recovery_enablement = "POINT_IN_TIME_RECOVERY_ENABLED"
   delete_protection_state           = "DELETE_PROTECTION_ENABLED"
+  deletion_policy                   = "ABANDON"
 
-  depends_on = [google_project_service.services]
+  dynamic "cmek_config" {
+    for_each = var.firestore_cmek ? [1] : []
+    content {
+      kms_key_name = google_kms_crypto_key.cmek.id
+    }
+  }
+
+  depends_on = [google_project_service.services, google_kms_crypto_key_iam_member.cmek_users]
 }
 
 resource "google_firestore_backup_schedule" "daily" {
@@ -22,55 +31,111 @@ resource "google_firestore_backup_schedule" "daily" {
   daily_recurrence {}
 }
 
-# ---------------------------------------------------------------------------
-# Storage: BigQuery (SIEM data lake)
-# ---------------------------------------------------------------------------
-resource "google_bigquery_dataset" "events" {
-  project                         = google_project.tenant.project_id
-  dataset_id                      = "soc_events"
-  friendly_name                   = "Normalized security events"
-  description                     = "Normalized log events for ${var.customer_display_name}. Partitions expire after ${var.log_retention_days} days."
-  location                        = var.region
-  default_partition_expiration_ms = var.log_retention_days * 86400000
-  delete_contents_on_destroy      = false
-  labels                          = local.labels
+resource "google_firestore_backup_schedule" "weekly" {
+  project   = google_project.tenant.project_id
+  database  = google_firestore_database.main.name
+  retention = "8467200s" # 14 weeks
 
-  default_encryption_configuration {
-    kms_key_name = google_kms_crypto_key.cmek.id
+  weekly_recurrence {
+    day = "SUNDAY"
   }
-
-  depends_on = [google_kms_crypto_key_iam_member.bq]
 }
 
-resource "google_bigquery_dataset" "detections" {
-  project                    = google_project.tenant.project_id
-  dataset_id                 = "soc_detections"
-  friendly_name              = "Detections and alert history"
-  description                = "Detection results, alert history and analyst metrics for ${var.customer_display_name}."
-  location                   = var.region
-  delete_contents_on_destroy = false
-  labels                     = local.labels
+locals {
+  firestore_indexes = {
+    alerts_status_last_seen = {
+      collection = "alerts"
+      fields     = [["status", "ASCENDING"], ["last_seen", "DESCENDING"]]
+    }
+    alerts_severity_last_seen = {
+      collection = "alerts"
+      fields     = [["severity", "ASCENDING"], ["last_seen", "DESCENDING"]]
+    }
+    alerts_status_severity_last_seen = {
+      collection = "alerts"
+      fields     = [["status", "ASCENDING"], ["severity", "ASCENDING"], ["last_seen", "DESCENDING"]]
+    }
+    alerts_assignee_last_seen = {
+      collection = "alerts"
+      fields     = [["assignee", "ASCENDING"], ["last_seen", "DESCENDING"]]
+    }
+    alerts_assignee_status_last_seen = {
+      collection = "alerts"
+      fields     = [["assignee", "ASCENDING"], ["status", "ASCENDING"], ["last_seen", "DESCENDING"]]
+    }
+    cases_status_updated = {
+      collection = "cases"
+      fields     = [["status", "ASCENDING"], ["updated_at", "DESCENDING"]]
+    }
+    audit_actor_ts = {
+      collection = "audit"
+      fields     = [["actor", "ASCENDING"], ["ts", "DESCENDING"]]
+    }
+  }
+}
 
-  default_encryption_configuration {
-    kms_key_name = google_kms_crypto_key.cmek.id
+resource "google_firestore_index" "idx" {
+  for_each = local.firestore_indexes
+
+  project    = google_project.tenant.project_id
+  database   = google_firestore_database.main.name
+  collection = each.value.collection
+
+  dynamic "fields" {
+    for_each = each.value.fields
+    content {
+      field_path = fields.value[0]
+      order      = fields.value[1]
+    }
+  }
+}
+
+# Deny-all security rules: browsers never talk to Firestore directly, only through soc-portal.
+resource "google_firebaserules_ruleset" "firestore" {
+  project = google_project.tenant.project_id
+
+  source {
+    files {
+      name    = "firestore.rules"
+      content = <<-RULES
+        rules_version = '2';
+        service cloud.firestore {
+          match /databases/{database}/documents {
+            match /{document=**} {
+              allow read, write: if false;
+            }
+          }
+        }
+      RULES
+    }
   }
 
-  depends_on = [google_kms_crypto_key_iam_member.bq]
+  depends_on = [google_firestore_database.main]
+}
+
+resource "google_firebaserules_release" "firestore" {
+  project      = google_project.tenant.project_id
+  name         = "cloud.firestore"
+  ruleset_name = google_firebaserules_ruleset.firestore.name
+
+  lifecycle {
+    replace_triggered_by = [google_firebaserules_ruleset.firestore]
+  }
 }
 
 # ---------------------------------------------------------------------------
 # AI/ML (Google models only)
-# 1. Vertex AI endpoint for the tenant's custom anomaly model. The model itself is
-#    uploaded and deployed by the tenant-release pipeline (phase 5).
-# 2. Gemini on Vertex AI is a Google-managed publisher model: nothing to provision here.
-#    The workloads call it in var.gemini_location with their own service accounts
-#    (roles/aiplatform.user in iam.tf); usage is billed to this tenant project.
+# 1. Vertex AI endpoint for the tenant's anomaly model. The weekly ml-trainer job trains on this
+#    tenant's own data and deploys to it once anomaly.min_training_days of data exist; until then
+#    the endpoint has no deployed model and costs nothing.
+# 2. Gemini on Vertex AI is a Google-managed publisher model: nothing to provision. Workloads call
+#    it in var.gemini_location with their own service accounts; usage is billed to this project.
 # ---------------------------------------------------------------------------
 resource "google_vertex_ai_endpoint" "anomaly" {
   project      = google_project.tenant.project_id
-  name         = "1001" # numeric endpoint ID, unique within this tenant project
+  name         = "1001"
   display_name = "soc-anomaly-detector"
-  description  = "Custom anomaly-detection model for ${var.customer_display_name}"
+  description  = "Per-principal behaviour anomaly model for ${var.customer_display_name}"
   location     = local.vertex_location
   region       = local.vertex_location
   labels       = local.labels

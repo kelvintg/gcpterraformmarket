@@ -1,0 +1,350 @@
+# Streaming rules for Google Cloud (flow 1: customer Log Router sink).
+# Each rule carries its own test cases; libs/tests/test_rules.py runs them all.
+id: gcp-iam-primitive-role-granted
+title: Owner or Editor role granted
+description: |
+  A basic Owner or Editor role was granted on a project, folder, organization or resource.
+  Basic roles bypass least privilege and are a common persistence / privilege-escalation step.
+severity: high
+mitre:
+  - {tactic: Privilege Escalation, technique_id: T1098.003, technique: "Account Manipulation: Additional Cloud Roles"}
+source_types: [gcp_audit]
+match:
+  all:
+    - {field: outcome, op: eq, value: success}
+    - {field: labels.iam_bindings_added, op: startswith, value: ["roles/owner|", "roles/editor|"]}
+group_by: [principal_user, target_resource]
+suppress_minutes: 60
+response:
+  - Confirm the change with the principal's manager or the change ticket.
+  - If unapproved, remove the binding and review every action by the principal in the last 24 hours.
+tests:
+  match:
+    - {source_type: gcp_audit, outcome: success, action: SetIamPolicy, labels: {iam_bindings_added: ["roles/owner|user:eve@example.com"]}}
+  no_match:
+    - {source_type: gcp_audit, outcome: success, action: SetIamPolicy, labels: {iam_bindings_added: ["roles/viewer|user:bob@example.com"]}}
+---
+id: gcp-resource-made-public
+title: Resource made public (allUsers / allAuthenticatedUsers)
+description: An IAM binding granted access to allUsers or allAuthenticatedUsers, exposing the resource to the internet.
+severity: high
+mitre:
+  - {tactic: Collection, technique_id: T1530, technique: Data from Cloud Storage}
+  - {tactic: Exfiltration, technique_id: T1537, technique: Transfer Data to Cloud Account}
+source_types: [gcp_audit]
+match:
+  all:
+    - {field: outcome, op: eq, value: success}
+    - {field: labels.iam_bindings_added, op: endswith, value: ["|allUsers", "|allAuthenticatedUsers"]}
+group_by: [target_resource]
+suppress_minutes: 60
+response:
+  - Verify the resource is meant to be public (for example static website assets); otherwise remove the binding now.
+  - Review the resource's access logs since the change for downloads by unknown IP addresses.
+tests:
+  match:
+    - {source_type: gcp_audit, outcome: success, labels: {iam_bindings_added: ["roles/storage.objectViewer|allUsers"]}}
+  no_match:
+    - {source_type: gcp_audit, outcome: success, labels: {iam_bindings_added: ["roles/storage.objectViewer|user:a@b.com"]}}
+---
+id: gcp-sa-key-created
+title: Service account key created
+description: A long-lived service account key was created. Keys are a leading cause of cloud credential leaks.
+severity: medium
+mitre:
+  - {tactic: Persistence, technique_id: T1098.001, technique: "Account Manipulation: Additional Cloud Credentials"}
+source_types: [gcp_audit]
+match:
+  all:
+    - {field: action, op: endswith, value: CreateServiceAccountKey}
+    - {field: outcome, op: eq, value: success}
+group_by: [principal_user, target_resource]
+suppress_minutes: 60
+false_positives: [Legacy CI/CD systems that still use keys]
+response:
+  - Ask the principal why a key was needed; prefer Workload Identity Federation.
+  - If unexpected, disable the key and the service account, then review its recent activity.
+tests:
+  match:
+    - {source_type: gcp_audit, outcome: success, action: google.iam.admin.v1.CreateServiceAccountKey}
+  no_match:
+    - {source_type: gcp_audit, outcome: failure, action: google.iam.admin.v1.CreateServiceAccountKey}
+---
+id: gcp-logging-tampering
+title: Cloud Logging sink, exclusion or bucket changed
+description: Log routing was deleted or modified, which can blind the SOC (including the SecurityOperationCenterFirst export sink).
+severity: high
+mitre:
+  - {tactic: Defense Evasion, technique_id: T1562.008, technique: "Impair Defenses: Disable or Modify Cloud Logs"}
+source_types: [gcp_audit]
+match:
+  all:
+    - {field: outcome, op: eq, value: success}
+    - field: action
+      op: in
+      value:
+        - google.logging.v2.ConfigServiceV2.DeleteSink
+        - google.logging.v2.ConfigServiceV2.UpdateSink
+        - google.logging.v2.ConfigServiceV2.CreateExclusion
+        - google.logging.v2.ConfigServiceV2.UpdateExclusion
+        - google.logging.v2.ConfigServiceV2.DeleteBucket
+        - google.logging.v2.ConfigServiceV2.UpdateBucket
+        - google.logging.v2.ConfigServiceV2.UpdateSettings
+group_by: [principal_user, target_resource]
+suppress_minutes: 60
+response:
+  - Confirm the change was planned. If not, restore the sink or exclusion and investigate the principal.
+tests:
+  match:
+    - {source_type: gcp_audit, outcome: success, action: google.logging.v2.ConfigServiceV2.DeleteSink}
+  no_match:
+    - {source_type: gcp_audit, outcome: success, action: google.logging.v2.ConfigServiceV2.ListSinks}
+---
+id: gcp-audit-config-changed
+title: Data Access audit logging configuration changed
+description: The IAM audit configuration was changed (for example Data Access logs were disabled).
+severity: high
+mitre:
+  - {tactic: Defense Evasion, technique_id: T1562.008, technique: "Impair Defenses: Disable or Modify Cloud Logs"}
+source_types: [gcp_audit]
+match:
+  all:
+    - {field: action, op: endswith, value: SetIamPolicy}
+    - {field: outcome, op: eq, value: success}
+    - {field: raw.protoPayload.serviceData.policyDelta.auditConfigDeltas, op: exists}
+group_by: [principal_user, target_resource]
+suppress_minutes: 60
+tests:
+  match:
+    - {source_type: gcp_audit, outcome: success, action: SetIamPolicy, raw: {protoPayload: {serviceData: {policyDelta: {auditConfigDeltas: [{action: REMOVE, service: allServices, logType: DATA_READ}]}}}}}
+  no_match:
+    - {source_type: gcp_audit, outcome: success, action: SetIamPolicy, raw: {protoPayload: {serviceData: {policyDelta: {bindingDeltas: []}}}}}
+---
+id: gcp-firewall-open-to-internet
+title: Firewall rule opens SSH, RDP or all ports to the internet
+description: A VPC firewall rule was created or changed to allow 0.0.0.0/0 to SSH (22), RDP (3389) or every port.
+severity: high
+mitre:
+  - {tactic: Defense Evasion, technique_id: T1562.007, technique: "Impair Defenses: Disable or Modify Cloud Firewall"}
+source_types: [gcp_audit]
+match:
+  all:
+    - {field: outcome, op: eq, value: success}
+    - {field: action, op: regex, value: 'compute\.firewalls\.(insert|patch|update)$'}
+    - {field: raw.protoPayload.request.sourceRanges, op: in, value: ["0.0.0.0/0", "::/0"]}
+    - field: raw.protoPayload.request.alloweds
+      op: any_item
+      value:
+        any:
+          - {field: IPProtocol, op: eq, value: all}
+          - {not: {field: ports, op: exists}}
+          - {field: ports, op: in, value: ["22", "3389", "0-65535", "1-65535"]}
+group_by: [target_resource]
+suppress_minutes: 60
+response:
+  - Restrict the source ranges (IAP TCP forwarding range 35.235.240.0/20 for admin access) or delete the rule.
+tests:
+  match:
+    - {source_type: gcp_audit, outcome: success, action: v1.compute.firewalls.insert, raw: {protoPayload: {request: {sourceRanges: ["0.0.0.0/0"], alloweds: [{IPProtocol: tcp, ports: ["22"]}]}}}}
+  no_match:
+    - {source_type: gcp_audit, outcome: success, action: v1.compute.firewalls.insert, raw: {protoPayload: {request: {sourceRanges: ["0.0.0.0/0"], alloweds: [{IPProtocol: tcp, ports: ["443"]}]}}}}
+    - {source_type: gcp_audit, outcome: success, action: v1.compute.firewalls.insert, raw: {protoPayload: {request: {sourceRanges: ["10.0.0.0/8"], alloweds: [{IPProtocol: tcp, ports: ["22"]}]}}}}
+---
+id: gcp-org-policy-changed
+title: Organization policy changed
+description: An organization policy constraint was created, changed or deleted. Org policies are preventive guardrails.
+severity: medium
+mitre:
+  - {tactic: Defense Evasion, technique_id: T1484, technique: Domain or Tenant Policy Modification}
+source_types: [gcp_audit]
+match:
+  all:
+    - {field: outcome, op: eq, value: success}
+    - {field: action, op: regex, value: '(SetOrgPolicy|ClearOrgPolicy|OrgPolicy\.(CreatePolicy|UpdatePolicy|DeletePolicy))$'}
+group_by: [principal_user, target_resource]
+suppress_minutes: 60
+tests:
+  match:
+    - {source_type: gcp_audit, outcome: success, action: google.cloud.orgpolicy.v2.OrgPolicy.DeletePolicy}
+  no_match:
+    - {source_type: gcp_audit, outcome: success, action: google.cloud.orgpolicy.v2.OrgPolicy.GetPolicy}
+---
+id: gcp-kms-key-destroy
+title: KMS key version scheduled for destruction or disabled
+description: Destroying a key version makes all data encrypted with it unrecoverable (possible ransom or sabotage).
+severity: high
+mitre:
+  - {tactic: Impact, technique_id: T1485, technique: Data Destruction}
+source_types: [gcp_audit]
+match:
+  all:
+    - {field: outcome, op: eq, value: success}
+    - {field: action, op: endswith, value: [DestroyCryptoKeyVersion, DisableCryptoKeyVersion]}
+group_by: [principal_user, target_resource]
+suppress_minutes: 60
+response:
+  - Restore the key version (possible during the scheduled-destruction window) unless the change is approved.
+tests:
+  match:
+    - {source_type: gcp_audit, outcome: success, action: google.cloud.kms.v1.KeyManagementService.DestroyCryptoKeyVersion}
+  no_match:
+    - {source_type: gcp_audit, outcome: success, action: google.cloud.kms.v1.KeyManagementService.CreateCryptoKeyVersion}
+---
+id: gcp-vpc-sc-perimeter-changed
+title: VPC Service Controls perimeter or access level changed
+description: A VPC Service Controls perimeter or access level was modified, potentially opening a data exfiltration path.
+severity: high
+mitre:
+  - {tactic: Defense Evasion, technique_id: T1562.007, technique: "Impair Defenses: Disable or Modify Cloud Firewall"}
+source_types: [gcp_audit]
+match:
+  all:
+    - {field: outcome, op: eq, value: success}
+    - {field: labels.service, op: eq, value: accesscontextmanager.googleapis.com}
+    - {field: action, op: regex, value: '(Create|Update|Delete|Replace|Commit)(ServicePerimeters?|AccessLevels?)$'}
+group_by: [principal_user]
+suppress_minutes: 60
+tests:
+  match:
+    - {source_type: gcp_audit, outcome: success, labels: {service: accesscontextmanager.googleapis.com}, action: google.identity.accesscontextmanager.v1.AccessContextManager.UpdateServicePerimeter}
+  no_match:
+    - {source_type: gcp_audit, outcome: success, labels: {service: accesscontextmanager.googleapis.com}, action: google.identity.accesscontextmanager.v1.AccessContextManager.GetServicePerimeter}
+---
+id: gcp-wif-provider-created
+title: Workload Identity Federation pool or provider created
+description: A new external identity provider can mint Google credentials (cloud persistence technique).
+severity: medium
+mitre:
+  - {tactic: Persistence, technique_id: T1098.001, technique: "Account Manipulation: Additional Cloud Credentials"}
+source_types: [gcp_audit]
+match:
+  all:
+    - {field: outcome, op: eq, value: success}
+    - {field: action, op: regex, value: '(Create|Update|Undelete)WorkloadIdentityPool(Provider)?$'}
+group_by: [principal_user, target_resource]
+suppress_minutes: 60
+tests:
+  match:
+    - {source_type: gcp_audit, outcome: success, action: google.iam.v1.WorkloadIdentityPools.CreateWorkloadIdentityPoolProvider}
+  no_match:
+    - {source_type: gcp_audit, outcome: success, action: google.iam.v1.WorkloadIdentityPools.ListWorkloadIdentityPools}
+---
+id: gcp-cloudsql-open-to-internet
+title: Cloud SQL instance authorizes 0.0.0.0/0
+description: A Cloud SQL instance was configured to accept connections from any IPv4 address.
+severity: high
+mitre:
+  - {tactic: Initial Access, technique_id: T1190, technique: Exploit Public-Facing Application}
+source_types: [gcp_audit]
+match:
+  all:
+    - {field: outcome, op: eq, value: success}
+    - {field: action, op: regex, value: 'cloudsql\.instances\.(create|update|patch)$'}
+    - {field: raw.protoPayload.request, op: json_contains, value: "0.0.0.0/0"}
+group_by: [target_resource]
+suppress_minutes: 60
+tests:
+  match:
+    - {source_type: gcp_audit, outcome: success, action: cloudsql.instances.patch, raw: {protoPayload: {request: {body: {settings: {ipConfiguration: {authorizedNetworks: [{value: "0.0.0.0/0"}]}}}}}}}
+  no_match:
+    - {source_type: gcp_audit, outcome: success, action: cloudsql.instances.patch, raw: {protoPayload: {request: {body: {settings: {tier: db-custom-2-7680}}}}}}
+---
+id: gcp-gke-pod-exec
+title: Interactive exec into a GKE pod
+description: A human user opened a shell inside a running container (kubectl exec / attach).
+severity: medium
+mitre:
+  - {tactic: Execution, technique_id: T1609, technique: Container Administration Command}
+source_types: [gcp_audit]
+match:
+  all:
+    - {field: labels.service, op: eq, value: k8s.io}
+    - {field: action, op: regex, value: 'pods\.(exec|attach)\.create$'}
+    - {not: {field: principal_user, op: startswith, value: "system:"}}
+group_by: [principal_user, target_resource]
+suppress_minutes: 60
+tests:
+  match:
+    - {source_type: gcp_audit, principal_user: dev@example.com, action: io.k8s.core.v1.pods.exec.create, labels: {service: k8s.io}}
+  no_match:
+    - {source_type: gcp_audit, principal_user: "system:serviceaccount:kube-system:foo", action: io.k8s.core.v1.pods.exec.create, labels: {service: k8s.io}}
+---
+id: gcp-vpc-sc-violation
+title: Request blocked by VPC Service Controls
+description: A request was denied by a VPC Service Controls perimeter (possible exfiltration attempt or misconfiguration).
+severity: low
+mitre:
+  - {tactic: Exfiltration, technique_id: T1537, technique: Transfer Data to Cloud Account}
+source_types: [gcp_audit]
+match:
+  all:
+    - {field: category, op: eq, value: policy}
+    - {field: labels.log_type, op: eq, value: policy}
+group_by: [principal_user]
+suppress_minutes: 120
+tests:
+  match:
+    - {source_type: gcp_audit, category: policy, labels: {log_type: policy}}
+  no_match:
+    - {source_type: gcp_audit, category: configuration, labels: {log_type: activity}}
+---
+id: gcp-suspicious-login
+title: Suspicious Google sign-in for a workforce account
+description: Google flagged a sign-in as suspicious or government-backed, or disabled the account for hijacking or a leaked password.
+severity: high
+mitre:
+  - {tactic: Initial Access, technique_id: T1078.004, technique: "Valid Accounts: Cloud Accounts"}
+source_types: [gcp_audit]
+match:
+  all:
+    - {field: labels.service, op: eq, value: login.googleapis.com}
+    - field: labels.method_short
+      op: in
+      value: [suspiciousLogin, suspiciousLoginLessSecureApp, suspiciousProgrammaticLogin, govAttackWarning, accountDisabledHijacked, accountDisabledPasswordLeak, accountDisabledSpamming, leakedPassword]
+group_by: [principal_user]
+suppress_minutes: 240
+tests:
+  match:
+    - {source_type: gcp_audit, labels: {service: login.googleapis.com, method_short: suspiciousLogin}}
+  no_match:
+    - {source_type: gcp_audit, labels: {service: login.googleapis.com, method_short: loginSuccess}}
+---
+id: gcp-human-secret-access
+title: Human user read a Secret Manager secret
+description: A user account (not a workload) accessed a secret value. Requires Data Access logs for Secret Manager.
+severity: medium
+mitre:
+  - {tactic: Credential Access, technique_id: T1555, technique: Credentials from Password Stores}
+source_types: [gcp_audit]
+match:
+  all:
+    - {field: action, op: endswith, value: AccessSecretVersion}
+    - {field: outcome, op: eq, value: success}
+    - {field: principal_user, op: exists}
+    - {not: {field: principal_user, op: endswith, value: ".gserviceaccount.com"}}
+group_by: [principal_user, target_resource]
+suppress_minutes: 240
+tests:
+  match:
+    - {source_type: gcp_audit, outcome: success, principal_user: alice@example.com, action: google.cloud.secretmanager.v1.SecretManagerService.AccessSecretVersion}
+  no_match:
+    - {source_type: gcp_audit, outcome: success, principal_user: app@p.iam.gserviceaccount.com, action: google.cloud.secretmanager.v1.SecretManagerService.AccessSecretVersion}
+---
+id: gcp-armor-blocked-attack
+title: Cloud Armor blocked a web attack signature
+description: A customer load balancer's Cloud Armor policy denied a request matching a preconfigured WAF rule (SQLi, XSS, RCE, LFI).
+severity: low
+mitre:
+  - {tactic: Initial Access, technique_id: T1190, technique: Exploit Public-Facing Application}
+source_types: [gcp_lb]
+match:
+  all:
+    - {field: labels.armor_outcome, op: eq, value: DENY}
+    - {field: labels.armor_preconfigured_rules, op: exists}
+group_by: [src_ip]
+suppress_minutes: 60
+tests:
+  match:
+    - {source_type: gcp_lb, labels: {armor_outcome: DENY, armor_preconfigured_rules: ["owasp-crs-v030301-id942100-sqli"]}}
+  no_match:
+    - {source_type: gcp_lb, labels: {armor_outcome: ACCEPT}}

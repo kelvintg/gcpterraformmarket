@@ -1,6 +1,6 @@
 terraform {
   backend "gcs" {
-    bucket = "socfirst-tfstate"
+    bucket = "__STATE_BUCKET__"
     prefix = "tenants/__TENANT__"
   }
 }

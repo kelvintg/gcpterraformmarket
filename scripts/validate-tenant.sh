@@ -1,82 +1,73 @@
 #!/usr/bin/env bash
 # Post-provisioning checks for a SecurityOperationCenterFirst tenant. Exit code 0 only if every check passes.
-# Usage: scripts/validate-tenant.sh <tenant-name>
-set -uo pipefail
-
-[[ $# -eq 1 ]] || { echo "Usage: $0 <tenant-name>" >&2; exit 1; }
-
-TENANT="$1"
-EXPECTED_BILLING="billingAccounts/010C56-DBE422-956EBA"
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-
-cd "$ROOT/tenants/$TENANT" || exit 1
-terraform init -input=false >/dev/null
-OUT="$(terraform output -json tenant)"
-get() { printf '%s' "$OUT" | jq -r ".$1"; }
-
-P="$(get project_id)"; R="$(get region)"; K="$(get kms_key_id)"
-FOLDER="$(grep -E '^tenants_folder_id' terraform.tfvars | cut -d'"' -f2)"
-
+# Usage: scripts/validate-tenant.sh <tenant>
+. "$(dirname "$0")/lib.sh"
+set +e
+TENANT="${1:?usage: $0 <tenant>}"
+load_platform
+IMP="--impersonate-service-account=$PROVISIONER_SA"
+OUT="$(tenant_output "$TENANT")"
+g() { json_get "$OUT" "$1"; }
+P="$(g "d['project_id']")"; R="$(g "d['region']")"; K="$(g "d['kms_key_id']")"; HOST="$(g "d['portal_hostname']")"
 FAIL=0
-check() { # check "<name>" "<expected>" "<actual>"
-  if [[ "$3" == "$2" ]]; then printf 'PASS  %-32s %s\n' "$1" "$3"
-  else printf 'FAIL  %-32s expected [%s] got [%s]\n' "$1" "$2" "$3"; FAIL=1; fi
-}
-check_set() { # check_set "<name>" "<actual>"  -> passes when actual is non-empty
-  if [[ -n "$2" ]]; then printf 'PASS  %-32s %s\n' "$1" "$2"
-  else printf 'FAIL  %-32s expected a value, got nothing\n' "$1"; FAIL=1; fi
-}
+check() { if [[ "$3" == "$2" ]]; then printf 'PASS  %-40s %s\n' "$1" "$3"; else printf 'FAIL  %-40s expected [%s] got [%s]\n' "$1" "$2" "$3"; FAIL=1; fi; }
+check_set() { if [[ -n "$2" ]]; then printf 'PASS  %-40s %s\n' "$1" "$2"; else printf 'FAIL  %-40s expected a value\n' "$1"; FAIL=1; fi; }
+gc() { gcloud "$@" "$IMP" --project "$P" 2>/dev/null; }
+TOKEN="$(provisioner_token)"
+rest() { curl -fsS -H "Authorization: Bearer $TOKEN" "$1" 2>/dev/null; }
 
-echo "== Project and billing"
-check "Project ID"            "customer-${TENANT}-prod" "$P"
-check "Project state"         "ACTIVE" "$(gcloud projects describe "$P" --format='value(lifecycleState)')"
-check "Project folder"        "$FOLDER" "$(gcloud projects describe "$P" --format='value(parent.id)')"
-check "Billing account"       "$EXPECTED_BILLING" "$(gcloud billing projects describe "$P" --format='value(billingAccountName)')"
-check "Billing enabled"       "True" "$(gcloud billing projects describe "$P" --format='value(billingEnabled)')"
+echo "== Project and billing ($P)"
+check "Project state"            "ACTIVE" "$(gc projects describe "$P" --format='value(lifecycleState)')"
+check "Project folder"           "$TENANTS_FOLDER_ID" "$(gc projects describe "$P" --format='value(parent.id)')"
+check "Billing enabled"          "True" "$(gc billing projects describe "$P" --format='value(billingEnabled)')"
 
 echo "== Ingestion"
-check_set "Pub/Sub raw-logs"          "$(gcloud pubsub topics describe raw-logs --project "$P" --format='value(name)' 2>/dev/null)"
-check_set "Pub/Sub normalized-events" "$(gcloud pubsub topics describe normalized-events --project "$P" --format='value(name)' 2>/dev/null)"
-B="$(get raw_logs_bucket)"
-check "Bucket public access"  "enforced" "$(gcloud storage buckets describe "gs://$B" --format='value(public_access_prevention)')"
-check "Bucket CMEK"           "$K" "$(gcloud storage buckets describe "gs://$B" --format='value(default_kms_key)')"
+for t in raw-logs normalized-events alerts dead-letter; do
+  check "Topic $t CMEK" "$K" "$(gc pubsub topics describe "$t" --format='value(kmsKeyName)')"
+done
+check "Archive subscription -> GCS" "$(g "d['raw_archive_bucket']")" "$(gc pubsub subscriptions describe raw-archive --format='value(cloudStorageConfig.bucket)')"
+check "Events subscription -> BigQuery" "ACTIVE" "$(gc pubsub subscriptions describe events-to-bigquery --format='value(state)')"
+check "Alerts subscription -> BigQuery" "ACTIVE" "$(gc pubsub subscriptions describe alerts-to-bigquery --format='value(state)')"
+check "Archive bucket public access"   "enforced" "$(gc storage buckets describe "gs://$(g "d['raw_archive_bucket']")" --format='value(public_access_prevention)')"
+check "Archive bucket CMEK"            "$K" "$(gc storage buckets describe "gs://$(g "d['raw_archive_bucket']")" --format='value(default_kms_key)')"
 
 echo "== Backend"
-check "Function log-normalizer"  "ACTIVE" "$(gcloud functions describe log-normalizer --gen2 --region "$R" --project "$P" --format='value(state)')"
-check "Cloud Run detection-engine" "True" "$(gcloud run services describe detection-engine --region "$R" --project "$P" --format='value(status.conditions[0].status)')"
-check "Cloud Run soc-portal-api"   "True" "$(gcloud run services describe soc-portal-api --region "$R" --project "$P" --format='value(status.conditions[0].status)')"
+for w in pipeline-normalizer pipeline-detector; do
+  check "Worker pool $w ready" "CONDITION_SUCCEEDED" "$(rest "https://run.googleapis.com/v2/projects/$P/locations/$R/workerPools/$w" | json_get "$(cat)" "d['terminalCondition']['state']")"
+done
+for f in correlation-rules anomaly-scoring defender-pull alert-triage landing-loader; do
+  check "Function $f" "ACTIVE" "$(gc functions describe "$f" --gen2 --region "$R" --format='value(state)')"
+done
+check "Scheduler correlation-rules" "ENABLED" "$(gc scheduler jobs describe correlation-rules --location "$R" --format='value(state)')"
 
 echo "== Storage"
-check "Firestore (default)"   "FIRESTORE_NATIVE" "$(gcloud firestore databases describe --database='(default)' --project "$P" --format='value(type)')"
-check "BigQuery soc_events CMEK"     "$K" "$(bq --project_id="$P" show --format=json soc_events 2>/dev/null | jq -r '.defaultEncryptionConfiguration.kmsKeyName')"
-check "BigQuery soc_detections CMEK" "$K" "$(bq --project_id="$P" show --format=json soc_detections 2>/dev/null | jq -r '.defaultEncryptionConfiguration.kmsKeyName')"
+check "Firestore native" "FIRESTORE_NATIVE" "$(gc firestore databases describe --database='(default)' --format='value(type)')"
+check "Firestore PITR"   "POINT_IN_TIME_RECOVERY_ENABLED" "$(gc firestore databases describe --database='(default)' --format='value(pointInTimeRecoveryEnablement)')"
+check "BigQuery events table partitioned" "event_time" "$(rest "https://bigquery.googleapis.com/bigquery/v2/projects/$P/datasets/soc_events/tables/events" | json_get "$(cat)" "d['timePartitioning']['field']")"
+check "BigQuery events table CMEK" "$K" "$(rest "https://bigquery.googleapis.com/bigquery/v2/projects/$P/datasets/soc_events/tables/events" | json_get "$(cat)" "d['encryptionConfiguration']['kmsKeyName'].split('/cryptoKeyVersions')[0]")"
 
-echo "== AI/ML"
-check_set "Vertex AI model deployed" "$(gcloud ai endpoints describe "$(get vertex_endpoint_id)" --region "$(get vertex_location)" --project "$P" --format='value(deployedModels[0].id)' 2>/dev/null)"
-
-# Gemini smoke test: one tiny generateContent call, billed to the tenant project.
-gemini_check() { # gemini_check <model>
-  local loc host
-  loc="$(get gemini_location)"
-  case "$loc" in
-    global) host="aiplatform.googleapis.com" ;;
-    us|eu)  host="aiplatform.${loc}.rep.googleapis.com" ;;
-    *)      host="${loc}-aiplatform.googleapis.com" ;;
-  esac
-  curl -s -o /dev/null -w '%{http_code}' -X POST \
-    -H "Authorization: Bearer $(gcloud auth print-access-token)" -H "Content-Type: application/json" \
+echo "== AI/ML (Google models only)"
+gemini() {
+  local loc host; loc="$(g "d['gemini']['location']")"
+  case "$loc" in global) host="aiplatform.googleapis.com" ;; us|eu) host="aiplatform.${loc}.rep.googleapis.com" ;; *) host="${loc}-aiplatform.googleapis.com" ;; esac
+  curl -s -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
     "https://${host}/v1/projects/${P}/locations/${loc}/publishers/google/models/$1:generateContent" \
-    -d '{"contents":[{"role":"user","parts":[{"text":"Reply with OK"}]}],"generationConfig":{"maxOutputTokens":5}}'
+    -d '{"contents":[{"role":"user","parts":[{"text":"Reply with OK"}]}],"generationConfig":{"maxOutputTokens":512}}'
 }
-check "Gemini $(get gemini_model)"           "200" "$(gemini_check "$(get gemini_model)")"
-check "Gemini $(get gemini_reasoning_model)" "200" "$(gemini_check "$(get gemini_reasoning_model)")"
+check "Gemini $(g "d['gemini']['model']")"           "200" "$(gemini "$(g "d['gemini']['model']")")"
+check "Gemini $(g "d['gemini']['reasoning_model']")" "200" "$(gemini "$(g "d['gemini']['reasoning_model']")")"
+check_set "Vertex AI endpoint" "$(gc ai endpoints describe "$(g "d['vertex_endpoint_id']")" --region "$(g "d['vertex_location']")" --format='value(displayName)')"
 
-echo "== Frontend and security"
-check "TLS certificate"       "ACTIVE" "$(gcloud compute ssl-certificates describe "$(get ssl_certificate)" --global --project "$P" --format='value(managed.status)')"
-check "Cloud Armor attached"  "$(get armor_policy)" "$(gcloud compute backend-services describe "$(get backend_service)" --global --project "$P" --format='value(securityPolicy.basename())')"
-check "API /healthz"          "200" "$(curl -s -o /dev/null -w '%{http_code}' "https://$(get api_hostname)/healthz")"
-check "Portal (Firebase)"     "200" "$(curl -s -o /dev/null -w '%{http_code}' "https://$(get firebase_hosting_site).web.app/")"
-check "Cloud Run API direct access blocked" "404" "$(curl -s -o /dev/null -w '%{http_code}' "$(gcloud run services describe soc-portal-api --region "$R" --project "$P" --format='value(status.url)')/healthz")"
+echo "== Frontend and edge security"
+check "TLS certificate"              "ACTIVE" "$(gc compute ssl-certificates describe "$(g "d['ssl_certificate']")" --global --format='value(managed.status)')"
+check "Cloud Armor attached"         "$(g "d['armor_policy']")" "$(gc compute backend-services describe "$(g "d['backend_service']")" --global --format='value(securityPolicy.basename())')"
+check "Portal /healthz via LB"       "200" "$(curl -s -o /dev/null -w '%{http_code}' "https://$HOST/healthz")"
+check "Portal web app"               "200" "$(curl -s -o /dev/null -w '%{http_code}' "https://$HOST/")"
+check "HTTP redirects to HTTPS"      "301" "$(curl -s -o /dev/null -w '%{http_code}' "http://$HOST/")"
+check "API rejects anonymous calls"  "401" "$(curl -s -o /dev/null -w '%{http_code}' "https://$HOST/api/v1/alerts")"
+check "WAF blocks SQL injection"     "403" "$(curl -s -o /dev/null -w '%{http_code}' "https://$HOST/login?id=1%27%20OR%20%271%27=%271")"
+check "CSP header present"           "yes" "$(curl -sI "https://$HOST/" | grep -qi '^content-security-policy:.*frame-ancestors' && echo yes)"
+check "Cloud Run has no public URL"  "True" "$(rest "https://run.googleapis.com/v2/projects/$P/locations/$R/services/soc-portal" | json_get "$(cat)" "d.get('defaultUriDisabled', False)")"
 
 echo
 if [[ $FAIL -eq 0 ]]; then echo "RESULT: tenant $TENANT PASSED all checks"; else echo "RESULT: tenant $TENANT FAILED - see FAIL lines"; fi

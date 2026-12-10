@@ -8,3 +8,10 @@ override.tf
 override.tf.json
 *_override.tf
 *_override.tf.json
+tenant.tfplan
+bootstrap.tfplan
+**/node_modules/
+**/dist/
+**/__pycache__/
+.pytest_cache/
+*.pyc

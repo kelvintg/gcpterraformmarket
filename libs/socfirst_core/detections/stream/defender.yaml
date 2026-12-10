@@ -1,0 +1,20 @@
+# Microsoft Defender XDR (flow 3: Graph Security API alerts_v2, pulled by the defender-pull function).
+id: defender-alert
+title: Microsoft Defender XDR alert
+description: Alert raised by Microsoft Defender XDR (endpoint, identity, Office 365 or cloud apps).
+severity: low
+severity_from_event: true
+source_types: [defender]
+match:
+  all:
+    - {field: category, op: eq, value: alert}
+    - {not: {field: labels.status, op: eq, value: resolved}}
+group_by: [labels.alert_id]
+suppress_minutes: 10080
+response:
+  - Open the alert in the Microsoft Defender portal (alert_url label) for the process tree and evidence.
+tests:
+  match:
+    - {source_type: defender, category: alert, severity: high, labels: {alert_id: da1, status: new}}
+  no_match:
+    - {source_type: defender, category: alert, labels: {alert_id: da2, status: resolved}}

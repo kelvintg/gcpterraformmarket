@@ -1,0 +1,21 @@
+[
+  {"name": "alert_id", "type": "STRING", "mode": "REQUIRED"},
+  {"name": "op", "type": "STRING", "mode": "REQUIRED", "description": "created, updated, triaged."},
+  {"name": "updated_at", "type": "TIMESTAMP", "mode": "REQUIRED", "description": "When this snapshot was written (partition column)."},
+  {"name": "tenant", "type": "STRING", "mode": "NULLABLE"},
+  {"name": "rule_id", "type": "STRING", "mode": "NULLABLE"},
+  {"name": "rule_type", "type": "STRING", "mode": "NULLABLE", "description": "stream, correlation, anomaly."},
+  {"name": "title", "type": "STRING", "mode": "NULLABLE"},
+  {"name": "severity", "type": "STRING", "mode": "NULLABLE"},
+  {"name": "status", "type": "STRING", "mode": "NULLABLE"},
+  {"name": "assignee", "type": "STRING", "mode": "NULLABLE"},
+  {"name": "disposition", "type": "STRING", "mode": "NULLABLE"},
+  {"name": "first_seen", "type": "TIMESTAMP", "mode": "NULLABLE"},
+  {"name": "last_seen", "type": "TIMESTAMP", "mode": "NULLABLE"},
+  {"name": "count", "type": "INTEGER", "mode": "NULLABLE"},
+  {"name": "source_types", "type": "STRING", "mode": "REPEATED"},
+  {"name": "mitre", "type": "JSON", "mode": "NULLABLE"},
+  {"name": "entities", "type": "JSON", "mode": "NULLABLE"},
+  {"name": "triage", "type": "JSON", "mode": "NULLABLE"},
+  {"name": "actor", "type": "STRING", "mode": "NULLABLE", "description": "Analyst or service that made the change."}
+]

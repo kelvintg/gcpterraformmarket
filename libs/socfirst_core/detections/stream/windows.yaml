@@ -1,0 +1,156 @@
+# Streaming rules for Windows servers and Active Directory (flow 2: collector, Windows events).
+id: win-audit-log-cleared
+title: Windows event log cleared
+description: The Security (1102) or System (104) event log was cleared, a common anti-forensics step.
+severity: high
+mitre:
+  - {tactic: Defense Evasion, technique_id: T1070.001, technique: "Indicator Removal: Clear Windows Event Logs"}
+source_types: [windows]
+match:
+  all:
+    - {field: labels.event_id, op: in, value: [1102, 104]}
+group_by: [host]
+suppress_minutes: 60
+tests:
+  match:
+    - {source_type: windows, host: DC01, labels: {event_id: 1102}}
+  no_match:
+    - {source_type: windows, host: DC01, labels: {event_id: 4624}}
+---
+id: win-privileged-group-change
+title: Member added to a privileged Active Directory group
+description: An account was added to Domain Admins, Enterprise Admins, Schema Admins, Administrators or another highly privileged group.
+severity: high
+mitre:
+  - {tactic: Persistence, technique_id: T1098, technique: Account Manipulation}
+  - {tactic: Privilege Escalation, technique_id: T1078.002, technique: "Valid Accounts: Domain Accounts"}
+source_types: [windows]
+match:
+  all:
+    - {field: action, op: eq, value: member_added_to_group}
+    - {field: target_resource, op: regex, value: '(Domain Admins|Enterprise Admins|Schema Admins|(^|\\)Administrators$|Account Operators|Backup Operators|Server Operators|DnsAdmins|Group Policy Creator Owners)'}
+group_by: [target_user, target_resource]
+suppress_minutes: 60
+tests:
+  match:
+    - {source_type: windows, action: member_added_to_group, target_resource: 'CORP\Domain Admins', target_user: CN=eve}
+    - {source_type: windows, action: member_added_to_group, target_resource: 'BUILTIN\Administrators', target_user: CN=eve}
+  no_match:
+    - {source_type: windows, action: member_added_to_group, target_resource: 'CORP\Marketing'}
+---
+id: win-service-installed
+title: New Windows service installed
+description: A service was installed (7045 / 4697). Attackers install services for persistence and lateral movement (PsExec).
+severity: medium
+mitre:
+  - {tactic: Persistence, technique_id: T1543.003, technique: "Create or Modify System Process: Windows Service"}
+source_types: [windows]
+match:
+  all:
+    - {field: action, op: eq, value: service_installed}
+group_by: [host, target_resource]
+suppress_minutes: 1440
+false_positives: [Software deployment and patching windows]
+tests:
+  match:
+    - {source_type: windows, action: service_installed, host: WS01, target_resource: PSEXESVC}
+  no_match:
+    - {source_type: windows, action: logon}
+---
+id: win-scheduled-task-created
+title: Scheduled task created
+description: A scheduled task was registered (4698), a common persistence and execution technique.
+severity: medium
+mitre:
+  - {tactic: Persistence, technique_id: T1053.005, technique: "Scheduled Task/Job: Scheduled Task"}
+source_types: [windows]
+match:
+  all:
+    - {field: action, op: eq, value: scheduled_task_created}
+group_by: [host, target_resource]
+suppress_minutes: 1440
+tests:
+  match:
+    - {source_type: windows, action: scheduled_task_created, host: WS01}
+  no_match:
+    - {source_type: windows, action: scheduled_task_updated}
+---
+id: win-user-created
+title: Local or domain user account created
+description: A new user account was created (4720).
+severity: low
+mitre:
+  - {tactic: Persistence, technique_id: T1136, technique: Create Account}
+source_types: [windows]
+match:
+  all:
+    - {field: action, op: eq, value: user_created}
+group_by: [principal_user, target_user]
+suppress_minutes: 60
+tests:
+  match:
+    - {source_type: windows, action: user_created, principal_user: 'CORP\admin', target_user: 'CORP\newuser'}
+  no_match:
+    - {source_type: windows, action: user_deleted}
+---
+id: win-account-lockout
+title: Account locked out
+description: An account was locked out after repeated failed logons (4740), possibly password guessing.
+severity: medium
+mitre:
+  - {tactic: Credential Access, technique_id: T1110, technique: Brute Force}
+source_types: [windows]
+match:
+  all:
+    - {field: action, op: eq, value: account_locked_out}
+group_by: [principal_user]
+suppress_minutes: 60
+tests:
+  match:
+    - {source_type: windows, action: account_locked_out, principal_user: 'CORP\bob'}
+  no_match:
+    - {source_type: windows, action: logon}
+---
+id: win-suspicious-command
+title: Credential dumping or anti-recovery command executed
+description: |
+  A process command line matched well-known attacker tradecraft: credential dumping (mimikatz, LSASS
+  dumps, ntdsutil), shadow-copy or backup deletion used by ransomware, encoded PowerShell or download cradles.
+severity: high
+mitre:
+  - {tactic: Credential Access, technique_id: T1003, technique: OS Credential Dumping}
+  - {tactic: Impact, technique_id: T1490, technique: Inhibit System Recovery}
+  - {tactic: Execution, technique_id: T1059.001, technique: "Command and Scripting Interpreter: PowerShell"}
+source_types: [windows]
+match:
+  all:
+    - {field: action, op: eq, value: process_created}
+    - field: message
+      op: regex
+      value: '(mimikatz|sekurlsa|procdump.*lsass|comsvcs(\.dll)?[, ]+minidump|ntdsutil.*(ifm|snapshot)|vssadmin(\.exe)?\s+delete\s+shadows|wmic(\.exe)?\s+shadowcopy\s+delete|wbadmin(\.exe)?\s+delete|bcdedit.*recoveryenabled\s+no|powershell.*\s-e(nc(odedcommand)?)?\s+[a-z0-9+/=]{40,}|certutil.*-urlcache.*-f)'
+group_by: [host, principal_user]
+suppress_minutes: 60
+tests:
+  match:
+    - {source_type: windows, action: process_created, message: 'vssadmin.exe Delete Shadows /all /quiet'}
+    - {source_type: windows, action: process_created, message: 'rundll32.exe C:\windows\System32\comsvcs.dll, MiniDump 624 C:\temp\l.dmp full'}
+  no_match:
+    - {source_type: windows, action: process_created, message: 'notepad.exe C:\notes.txt'}
+---
+id: win-audit-policy-changed
+title: Windows audit policy changed
+description: System audit policy was changed (4719); attackers disable auditing to hide activity.
+severity: high
+mitre:
+  - {tactic: Defense Evasion, technique_id: T1562.002, technique: "Impair Defenses: Disable Windows Event Logging"}
+source_types: [windows]
+match:
+  all:
+    - {field: action, op: eq, value: audit_policy_changed}
+group_by: [host]
+suppress_minutes: 60
+tests:
+  match:
+    - {source_type: windows, action: audit_policy_changed, host: DC01}
+  no_match:
+    - {source_type: windows, action: logon}

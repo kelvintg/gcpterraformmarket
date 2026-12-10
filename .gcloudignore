@@ -1,0 +1,12 @@
+.git
+.gitignore
+**/node_modules/
+**/dist/
+**/.terraform/
+**/__pycache__/
+**/.pytest_cache/
+**/*.tfstate*
+**/*.tfplan
+docs/
+tenants/
+bootstrap/

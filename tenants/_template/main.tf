@@ -2,54 +2,67 @@
 # Generated from tenants/_template by scripts/new-tenant.sh. Edit only terraform.tfvars in generated copies.
 
 terraform {
-  required_version = ">= 1.6.0"
+  required_version = ">= 1.7.0"
 
   required_providers {
     google = {
       source  = "hashicorp/google"
-      version = ">= 6.0, < 7.0"
+      version = "~> 8.12"
     }
     google-beta = {
       source  = "hashicorp/google-beta"
-      version = ">= 6.0, < 7.0"
+      version = "~> 8.12"
     }
   }
 }
 
-# Credentials: the pipeline runs as tf-tenant-provisioner@socfirst-automation.iam.gserviceaccount.com.
-# For a local run, set GOOGLE_IMPERSONATE_SERVICE_ACCOUNT to that account instead of using personal rights.
+# Credentials: always the tf-tenant-provisioner service account (Cloud Build runs as it; for a local
+# run set GOOGLE_IMPERSONATE_SERVICE_ACCOUNT to it). Its home project (automation) is the quota project.
 provider "google" {
-  region                = var.region
-  billing_project       = "socfirst-automation"
-  user_project_override = true
+  region = var.region
 }
 
 provider "google-beta" {
-  region                = var.region
-  billing_project       = "socfirst-automation"
-  user_project_override = true
+  region = var.region
 }
 
 variable "tenant_name" { type = string }
+variable "project_id" {
+  type    = string
+  default = ""
+}
 variable "customer_display_name" { type = string }
 variable "marketplace_order_id" { type = string }
 variable "billing_account" { type = string }
 variable "tenants_folder_id" { type = string }
 variable "region" { type = string }
 variable "release_version" { type = string }
-variable "base_domain" { type = string }
-variable "ops_group" { type = string }
-variable "notification_channels" {
-  type    = list(string)
-  default = []
+variable "shared" {
+  type = object({
+    project           = string
+    registry_repo     = optional(string, "socfirst")
+    registry_location = optional(string, "")
+    release_bucket    = string
+  })
 }
-variable "log_retention_days" {
-  type    = number
-  default = 365
+variable "base_domain" {
+  type    = string
+  default = ""
 }
-variable "api_min_instances" {
+variable "dns_zone" {
+  type = object({
+    project = string
+    name    = string
+  })
+  default = null
+}
+variable "business_timezone" {
+  type    = string
+  default = "UTC"
+}
+variable "monthly_budget_amount" {
   type    = number
-  default = 1
+  default = 0
 }
 variable "gemini_model" {
   type    = string
@@ -67,60 +80,135 @@ variable "vertex_location" {
   type    = string
   default = ""
 }
+variable "anomaly" {
+  type    = any
+  default = {}
+}
+variable "demo" {
+  type    = any
+  default = {}
+}
+variable "hot_retention_days" {
+  type    = number
+  default = 90
+}
+variable "archive_retention_days" {
+  type    = number
+  default = 365
+}
+variable "sizing" {
+  type    = any
+  default = {}
+}
+variable "allowed_source_ranges" {
+  type    = list(string)
+  default = []
+}
+variable "allowed_countries" {
+  type    = list(string)
+  default = []
+}
+variable "require_mfa" {
+  type    = bool
+  default = true
+}
+variable "log_sink_writer_identities" {
+  type    = list(string)
+  default = []
+}
+variable "collector_federation" {
+  type    = any
+  default = {}
+}
+variable "defender" {
+  type    = any
+  default = {}
+}
+variable "ops_members" {
+  type    = list(string)
+  default = []
+}
+variable "alert_emails" {
+  type    = list(string)
+  default = []
+}
+variable "notification_channels" {
+  type    = list(string)
+  default = []
+}
 
 module "tenant" {
   source = "../../modules/tenant"
 
   tenant_name           = var.tenant_name
+  project_id            = var.project_id
   customer_display_name = var.customer_display_name
   marketplace_order_id  = var.marketplace_order_id
   billing_account       = var.billing_account
   tenants_folder_id     = var.tenants_folder_id
   region                = var.region
   release_version       = var.release_version
+  shared                = var.shared
   base_domain           = var.base_domain
-  ops_group             = var.ops_group
-  notification_channels = var.notification_channels
-  log_retention_days    = var.log_retention_days
-  api_min_instances     = var.api_min_instances
+  dns_zone              = var.dns_zone
+  monthly_budget_amount = var.monthly_budget_amount
+  business_timezone     = var.business_timezone
 
   gemini_model           = var.gemini_model
   gemini_reasoning_model = var.gemini_reasoning_model
   gemini_location        = var.gemini_location
   vertex_location        = var.vertex_location
+  anomaly                = var.anomaly
+  demo                   = var.demo
+
+  hot_retention_days     = var.hot_retention_days
+  archive_retention_days = var.archive_retention_days
+  sizing                 = var.sizing
+  allowed_source_ranges  = var.allowed_source_ranges
+  allowed_countries      = var.allowed_countries
+  require_mfa            = var.require_mfa
+
+  log_sink_writer_identities = var.log_sink_writer_identities
+  collector_federation       = var.collector_federation
+  defender                   = var.defender
+
+  ops_members           = var.ops_members
+  alert_emails          = var.alert_emails
+  notification_channels = var.notification_channels
 }
 
 output "tenant" {
   description = "Everything the release pipeline, validation and the tenant register need."
   value = {
-    project_id                = module.tenant.project_id
-    project_number            = module.tenant.project_number
-    billing_account           = module.tenant.billing_account
-    region                    = module.tenant.region
-    release_version           = module.tenant.release_version
-    api_hostname              = module.tenant.api_hostname
-    lb_ip                     = module.tenant.lb_ip
-    ssl_certificate           = module.tenant.ssl_certificate
-    armor_policy              = module.tenant.armor_policy
-    backend_service           = module.tenant.backend_service
-    raw_logs_topic            = module.tenant.raw_logs_topic
-    normalized_topic          = module.tenant.normalized_topic
-    function_name             = module.tenant.function_name
-    run_portal_api            = module.tenant.run_portal_api
-    run_detection_engine      = module.tenant.run_detection_engine
-    firestore_database        = module.tenant.firestore_database
-    bq_events_dataset         = module.tenant.bq_events_dataset
-    bq_detections_dataset     = module.tenant.bq_detections_dataset
-    raw_logs_bucket           = module.tenant.raw_logs_bucket
-    vertex_endpoint_id        = module.tenant.vertex_endpoint_id
-    vertex_location           = module.tenant.vertex_location
-    gemini_model              = module.tenant.gemini_model
-    gemini_reasoning_model    = module.tenant.gemini_reasoning_model
-    gemini_location           = module.tenant.gemini_location
-    registry_location         = module.tenant.registry_location
-    firebase_hosting_site     = module.tenant.firebase_hosting_site
-    firebase_web_app_id       = module.tenant.firebase_web_app_id
-    collector_service_account = module.tenant.collector_service_account
-    kms_key_id                = module.tenant.kms_key_id
+    project_id         = module.tenant.project_id
+    project_number     = module.tenant.project_number
+    billing_account    = module.tenant.billing_account
+    region             = module.tenant.region
+    release_version    = module.tenant.release_version
+    portal_url         = module.tenant.portal_url
+    portal_hostname    = module.tenant.portal_hostname
+    lb_ip              = module.tenant.lb_ip
+    ssl_certificate    = module.tenant.ssl_certificate
+    armor_policy       = module.tenant.armor_policy
+    backend_service    = module.tenant.backend_service
+    raw_logs_topic     = module.tenant.raw_logs_topic
+    normalized_topic   = module.tenant.normalized_topic
+    alerts_topic       = module.tenant.alerts_topic
+    functions          = module.tenant.functions
+    worker_pools       = module.tenant.worker_pools
+    run_portal         = module.tenant.run_portal
+    firestore_database = module.tenant.firestore_database
+    bq_events_table    = module.tenant.bq_events_table
+    bq_alerts_table    = module.tenant.bq_alerts_table
+    raw_archive_bucket = module.tenant.raw_archive_bucket
+    landing_bucket     = module.tenant.landing_bucket
+    models_bucket      = module.tenant.models_bucket
+    vertex_endpoint_id = module.tenant.vertex_endpoint_id
+    vertex_location    = module.tenant.vertex_location
+    gemini             = module.tenant.gemini
+    registry           = module.tenant.registry
+    collector          = module.tenant.collector
+    defender           = module.tenant.defender
+    kms_key_id         = module.tenant.kms_key_id
   }
 }
