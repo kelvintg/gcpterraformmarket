@@ -1,0 +1,75 @@
+# Streaming rules for on-prem network security devices (flow 2: Palo Alto Networks, Cisco ASA/FTD, CEF).
+id: paloalto-threat-high
+title: Palo Alto Networks high or critical threat
+description: The firewall threat engine reported a high or critical threat (exploit, malware, C2, spyware).
+severity: high
+severity_from_event: true
+mitre:
+  - {tactic: Command and Control, technique_id: T1071, technique: Application Layer Protocol}
+source_types: [paloalto]
+match:
+  all:
+    - {field: category, op: eq, value: threat}
+    - {field: severity, op: in, value: [high, critical]}
+group_by: [src_ip, labels.threat_id]
+suppress_minutes: 60
+response:
+  - Check whether the session was blocked (action). If it was allowed, isolate the internal host and collect forensics.
+tests:
+  match:
+    - {source_type: paloalto, category: threat, severity: critical, src_ip: 10.0.0.5, labels: {threat_id: "86000"}}
+  no_match:
+    - {source_type: paloalto, category: threat, severity: low}
+---
+id: firewall-admin-change
+title: Network firewall configuration changed
+description: An administrator changed the configuration of a Palo Alto Networks or Cisco ASA firewall.
+severity: low
+mitre:
+  - {tactic: Defense Evasion, technique_id: T1562.004, technique: "Impair Defenses: Disable or Modify System Firewall"}
+source_types: [paloalto, cisco_asa]
+match:
+  all:
+    - {field: category, op: eq, value: configuration}
+group_by: [source_name, principal_user]
+suppress_minutes: 60
+tests:
+  match:
+    - {source_type: cisco_asa, category: configuration, principal_user: admin, action: write memory}
+  no_match:
+    - {source_type: cisco_asa, category: network}
+---
+id: cisco-asa-threat-detection
+title: Cisco ASA threat detection triggered
+description: The ASA basic threat detection reported a drop-rate burst (scanning or denial of service).
+severity: medium
+mitre:
+  - {tactic: Discovery, technique_id: T1046, technique: Network Service Discovery}
+source_types: [cisco_asa]
+match:
+  all:
+    - {field: category, op: eq, value: threat}
+group_by: [source_name, labels.threat_object]
+suppress_minutes: 60
+tests:
+  match:
+    - {source_type: cisco_asa, category: threat, labels: {threat_object: Scanning}}
+  no_match:
+    - {source_type: cisco_asa, category: network}
+---
+id: cef-high-severity
+title: High-severity event from a CEF security device
+description: A third-party security device (IPS, EDR, proxy) reported a high or critical event over CEF.
+severity: high
+severity_from_event: true
+source_types: [cef]
+match:
+  all:
+    - {field: severity, op: in, value: [high, critical]}
+group_by: [source_name, labels.signature_id, src_ip]
+suppress_minutes: 60
+tests:
+  match:
+    - {source_type: cef, severity: critical}
+  no_match:
+    - {source_type: cef, severity: medium}

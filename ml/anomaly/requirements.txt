@@ -1,0 +1,10 @@
+# scikit-learn / numpy are pinned to what the Vertex AI prebuilt serving container
+# (sklearn-cpu.1-6, Python 3.10) can unpickle. Bump together with SERVING_IMAGE only.
+scikit-learn==1.6.1
+numpy==1.26.4
+scipy==1.14.1
+joblib==1.4.2
+google-cloud-aiplatform==2.10.0
+google-cloud-bigquery==3.47.0
+google-cloud-storage==3.17.2
+PyYAML==6.0.4

@@ -2,30 +2,53 @@
 tenant_name           = "__TENANT__"
 customer_display_name = "__DISPLAY_NAME__"
 marketplace_order_id  = "__ORDER_ID__"
-region                = "__REGION__" # any Google Cloud region the customer selects
+region                = "__REGION__" # customer data at rest stays in this region
+business_timezone     = "UTC"        # IANA zone for business-hours features, e.g. Asia/Ho_Chi_Minh
+
+# ---- Platform values (from bootstrap outputs, tenants/platform.env) ----
+billing_account   = "__BILLING_ACCOUNT__"
+tenants_folder_id = "__TENANTS_FOLDER_ID__"
+shared = {
+  project        = "__SHARED_PROJECT__"
+  release_bucket = "__RELEASE_BUCKET__"
+}
+
+# Current platform release; bump when a new release ships (scripts/build-release.sh).
+release_version = "__RELEASE__"
+
+# ---- Portal hostname ----
+# Empty = <tenant>.<lb-ip>.sslip.io (works without DNS). For a real domain set base_domain and,
+# if the zone is in Cloud DNS, dns_zone = { project = "...", name = "..." }.
+base_domain = ""
 
 # ---- AI: Google models only ----
-# Gemini is served from the global endpoint by default, so it works for a tenant in any region.
-# For customers that require in-region ML processing, set gemini_location to "us", "eu" or their
-# region (check that the model is offered there). vertex_location = "" keeps the custom-model
-# endpoint in the tenant region; set the nearest Vertex AI region if the tenant region has none.
 gemini_model           = "gemini-3.8-flash"
 gemini_reasoning_model = "gemini-4-argon"
 gemini_location        = "global"
 vertex_location        = ""
 
-# ---- Values shared by every SecurityOperationCenterFirst tenant (set once in tenants/_template) ----
-billing_account   = "010C56-DBE422-956EBA"
-tenants_folder_id = "REPLACE_WITH_TENANTS_PROD_FOLDER_ID" # numeric ID of SecurityOperationCenterFirst > Tenants > Production
-ops_group         = "group:REPLACE_WITH_SRE_GROUP_EMAIL"  # e.g. group:socfirst-sre@<your-domain>
-base_domain       = "REPLACE_WITH_BASE_DOMAIN"            # zone socfirst-public; API = api.<tenant>.<base_domain>
+# ---- Retention and sizing ----
+hot_retention_days     = 90
+archive_retention_days = 365
+sizing = {
+  normalizer_instances = 1
+  detector_instances   = 1
+  portal_min_instances = 1
+}
+monthly_budget_amount = 4000 # in the billing account currency; alerts at 50/90/100% and forecast
 
-# Current platform release; bump here when a new release ships.
-release_version = "2026.11.2"
+# ---- Data sources ----
+log_sink_writer_identities = [] # flow 1: writer_identity output of modules/customer-log-sink
+collector_federation       = {} # flow 2: { x509_trust_anchors_pem = [file("ca.pem")] } or OIDC
+defender                   = {} # flow 3: { enabled = true, entra_tenant_id = "...", client_id = "..." }
 
-# Cloud Monitoring channel IDs for SRE on-call, e.g. "projects/socfirst-shared/notificationChannels/1234567890".
-notification_channels = []
+# ---- Demo mode ----
+demo = {
+  enabled            = false # true only for showcase tenants, never for a real customer
+  every_minutes      = 5
+  attack_probability = 0.15 # ~2 attack scenarios per hour, each triaged by Gemini
+}
 
-# ---- Sizing (defaults suit a customer sending up to ~50 GB of logs per day) ----
-log_retention_days = 365
-api_min_instances  = 1
+# ---- Access and alerting ----
+ops_members  = [] # e.g. ["group:socfirst-sre@<your-domain>"]
+alert_emails = [] # budget and health alert recipients

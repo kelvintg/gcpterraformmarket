@@ -1,5 +1,6 @@
-# Trigger "tenant-plan": pull request to main; included files: tenants/**, modules/**
-# Runs terraform plan for every tenant folder changed in the PR (all tenants if the module changed).
+# Trigger "tenant-plan": pull requests to main touching tenants/** or modules/**.
+# Runs terraform plan for every changed tenant (all tenants when a module changed).
+# The trigger runs as tf-tenant-provisioner (set on the trigger, not here).
 substitutions:
   _TF_VERSION: "1.9.8"
 
@@ -16,7 +17,7 @@ steps:
         if echo "$$changed" | grep -q '^modules/'; then
           tenants=$$(ls -d tenants/*/ | xargs -n1 basename | grep -v '^_template$$' || true)
         else
-          tenants=$$(echo "$$changed" | awk -F/ '$$1=="tenants" && $$2!="_template" {print $$2}' | sort -u)
+          tenants=$$(echo "$$changed" | awk -F/ '$$1=="tenants" && $$2!="_template" && $$2!="platform.env" {print $$2}' | sort -u)
         fi
         [ -n "$$tenants" ] || { echo "No tenant changes."; exit 0; }
         for t in $$tenants; do
@@ -28,7 +29,6 @@ steps:
           cd - >/dev/null
         done
 
-serviceAccount: "projects/socfirst-automation/serviceAccounts/tf-tenant-provisioner@socfirst-automation.iam.gserviceaccount.com"
 options:
   logging: CLOUD_LOGGING_ONLY
 timeout: "1800s"

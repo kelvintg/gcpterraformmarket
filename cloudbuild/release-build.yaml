@@ -1,0 +1,86 @@
+# Builds one platform release in the shared project (scripts/build-release.sh submits it):
+#   tests -> container images (pipeline, portal, ml-trainer, collector) -> Cloud Functions source archive
+# Images are pushed with immutable tags (= release version); a release can never be overwritten.
+substitutions:
+  _RELEASE: ""
+  _REGISTRY: ""        # e.g. asia-docker.pkg.dev/socf-shared-xxxx/socfirst
+  _RELEASE_BUCKET: ""  # e.g. socf-shared-releases-xxxx
+
+steps:
+  - id: guard
+    name: python:3.12-slim
+    entrypoint: bash
+    args:
+      - -c
+      - |
+        set -eu
+        [[ "${_RELEASE}" =~ ^[0-9]{4}\.[0-9]{1,2}\.[0-9]+$ ]] || { echo "_RELEASE must look like 2026.11.3"; exit 1; }
+        [ -n "${_REGISTRY}" ] && [ -n "${_RELEASE_BUCKET}" ] || { echo "_REGISTRY and _RELEASE_BUCKET are required"; exit 1; }
+
+  - id: unit-tests
+    name: python:3.12-slim
+    entrypoint: bash
+    args:
+      - -c
+      - |
+        set -eu
+        pip install -q --disable-pip-version-check pytest==8.* PyYAML==6.0.4 fastapi==0.165.0 "pydantic[email]==2.14.4" httpx google-cloud-bigquery==3.47.0 tzdata==2025.2
+        python -m pytest -q -p no:cacheprovider libs/tests services/portal/api/tests
+
+  - id: functions-archive
+    name: python:3.12-slim
+    entrypoint: python
+    args:
+      - -c
+      - |
+        import pathlib, zipfile
+        out = zipfile.ZipFile("/workspace/soc-functions.zip", "w", zipfile.ZIP_DEFLATED)
+        for f in ("main.py", "requirements.txt"):
+            out.write(f"services/functions/{f}", f)
+        for p in pathlib.Path("libs/socfirst_core").rglob("*"):
+            if p.is_file() and "__pycache__" not in p.parts:
+                out.write(p, str(p.relative_to("libs")))
+        out.close()
+        print("functions archive:", len(zipfile.ZipFile("/workspace/soc-functions.zip").namelist()), "files")
+
+  - id: upload-functions
+    name: gcr.io/google.com/cloudsdktool/google-cloud-cli:stable
+    entrypoint: bash
+    args:
+      - -c
+      - |
+        set -eu
+        dest="gs://${_RELEASE_BUCKET}/functions/soc-functions/${_RELEASE}.zip"
+        if gcloud storage ls "$dest" >/dev/null 2>&1; then echo "$dest already exists (releases are immutable)"; exit 1; fi
+        gcloud storage cp /workspace/soc-functions.zip "$dest"
+
+  - id: image-pipeline
+    name: gcr.io/cloud-builders/docker
+    waitFor: [unit-tests]
+    args: [build, -f, services/pipeline/Dockerfile, -t, "${_REGISTRY}/pipeline:${_RELEASE}", --label, "release=${_RELEASE}", .]
+
+  - id: image-portal
+    name: gcr.io/cloud-builders/docker
+    waitFor: [unit-tests]
+    args: [build, -f, services/portal/Dockerfile, -t, "${_REGISTRY}/portal:${_RELEASE}", --label, "release=${_RELEASE}", .]
+
+  - id: image-ml-trainer
+    name: gcr.io/cloud-builders/docker
+    waitFor: [unit-tests]
+    args: [build, -f, ml/anomaly/Dockerfile, -t, "${_REGISTRY}/ml-trainer:${_RELEASE}", --label, "release=${_RELEASE}", .]
+
+  - id: image-collector
+    name: gcr.io/cloud-builders/docker
+    waitFor: [unit-tests]
+    args: [build, -f, services/collector/Dockerfile, -t, "${_REGISTRY}/collector:${_RELEASE}", --label, "release=${_RELEASE}", .]
+
+images:
+  - "${_REGISTRY}/pipeline:${_RELEASE}"
+  - "${_REGISTRY}/portal:${_RELEASE}"
+  - "${_REGISTRY}/ml-trainer:${_RELEASE}"
+  - "${_REGISTRY}/collector:${_RELEASE}"
+
+options:
+  logging: CLOUD_LOGGING_ONLY
+  machineType: E2_HIGHCPU_8
+timeout: "2400s"

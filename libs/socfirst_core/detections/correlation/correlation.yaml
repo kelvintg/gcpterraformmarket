@@ -1,0 +1,268 @@
+# Correlation rules: BigQuery SQL over soc_events.events, run by the correlation-rules function.
+#
+# Contract for every query:
+#   - filter the partition column with  event_time BETWEEN @start AND @end  (cost guardrail)
+#   - {events} is replaced with the tenant events table
+#   - return: group_key, first_seen, last_seen, event_count, principal_user, src_ip, host,
+#             target_resource, sample_event_ids (ARRAY<STRING>), details
+# Overlapping windows are expected: alerts are deduplicated per group_key and suppress window.
+id: brute-force-authentication
+title: Brute-force authentication from one source
+description: Many failed logons from a single IP address across Windows/AD, firewalls, VPN and Cloud SQL.
+severity: medium
+every_minutes: 5
+lookback_minutes: 15
+suppress_minutes: 60
+params: {threshold: 25}
+mitre:
+  - {tactic: Credential Access, technique_id: T1110.001, technique: "Brute Force: Password Guessing"}
+response:
+  - Block the source IP at the edge if it is external; check whether any logon from it succeeded afterwards.
+query: |
+  SELECT
+    src_ip AS group_key,
+    MIN(event_time) AS first_seen,
+    MAX(event_time) AS last_seen,
+    COUNT(*) AS event_count,
+    APPROX_TOP_COUNT(principal_user, 1)[SAFE_OFFSET(0)].value AS principal_user,
+    src_ip,
+    ANY_VALUE(host) AS host,
+    CAST(NULL AS STRING) AS target_resource,
+    ARRAY_AGG(event_id ORDER BY event_time DESC LIMIT 20) AS sample_event_ids,
+    FORMAT('%d failed logons against %d accounts from %s', COUNT(*), COUNT(DISTINCT principal_user), src_ip) AS details
+  FROM {events} AS e
+  WHERE event_time BETWEEN @start AND @end
+    AND category = 'authentication' AND outcome = 'failure' AND src_ip IS NOT NULL
+  GROUP BY src_ip
+  HAVING COUNT(*) >= @threshold
+---
+id: password-spray
+title: Password spray (one source, many accounts)
+description: Failed logons against many distinct accounts from one IP address.
+severity: high
+every_minutes: 5
+lookback_minutes: 30
+suppress_minutes: 120
+params: {threshold: 10}
+mitre:
+  - {tactic: Credential Access, technique_id: T1110.003, technique: "Brute Force: Password Spraying"}
+query: |
+  SELECT
+    src_ip AS group_key,
+    MIN(event_time) AS first_seen,
+    MAX(event_time) AS last_seen,
+    COUNT(*) AS event_count,
+    CAST(NULL AS STRING) AS principal_user,
+    src_ip,
+    ANY_VALUE(host) AS host,
+    CAST(NULL AS STRING) AS target_resource,
+    ARRAY_AGG(event_id ORDER BY event_time DESC LIMIT 20) AS sample_event_ids,
+    FORMAT('%d distinct accounts failed from %s (e.g. %s)', COUNT(DISTINCT principal_user), src_ip,
+           STRING_AGG(DISTINCT principal_user, ', ' LIMIT 5)) AS details
+  FROM {events} AS e
+  WHERE event_time BETWEEN @start AND @end
+    AND category = 'authentication' AND outcome = 'failure' AND src_ip IS NOT NULL AND principal_user IS NOT NULL
+  GROUP BY src_ip
+  HAVING COUNT(DISTINCT e.principal_user) >= @threshold
+---
+id: port-scan
+title: Port scan from one source
+description: One source touched many distinct destination ports (VPC Flow, firewall and NGFW logs).
+severity: medium
+every_minutes: 5
+lookback_minutes: 15
+suppress_minutes: 120
+params: {threshold: 100}
+mitre:
+  - {tactic: Discovery, technique_id: T1046, technique: Network Service Discovery}
+query: |
+  SELECT
+    src_ip AS group_key,
+    MIN(event_time) AS first_seen,
+    MAX(event_time) AS last_seen,
+    COUNT(*) AS event_count,
+    CAST(NULL AS STRING) AS principal_user,
+    src_ip,
+    ANY_VALUE(host) AS host,
+    CAST(NULL AS STRING) AS target_resource,
+    ARRAY_AGG(event_id ORDER BY event_time DESC LIMIT 20) AS sample_event_ids,
+    FORMAT('%d distinct ports on %d hosts probed by %s', COUNT(DISTINCT dst_port), COUNT(DISTINCT dst_ip), src_ip) AS details
+  FROM {events} AS e
+  WHERE event_time BETWEEN @start AND @end
+    AND category = 'network' AND src_ip IS NOT NULL AND dst_port IS NOT NULL
+    -- Google load balancer health checks
+    AND NOT STARTS_WITH(src_ip, '35.191.') AND NOT STARTS_WITH(src_ip, '130.211.')
+  GROUP BY src_ip
+  HAVING COUNT(DISTINCT e.dst_port) >= @threshold
+---
+id: gcp-permission-denied-burst
+title: Burst of permission-denied Google Cloud API calls
+description: One principal hit many PERMISSION_DENIED errors, typical of enumeration with stolen credentials.
+severity: medium
+every_minutes: 5
+lookback_minutes: 15
+suppress_minutes: 120
+params: {threshold: 30}
+mitre:
+  - {tactic: Discovery, technique_id: T1580, technique: Cloud Infrastructure Discovery}
+query: |
+  SELECT
+    principal_user AS group_key,
+    MIN(event_time) AS first_seen,
+    MAX(event_time) AS last_seen,
+    COUNT(*) AS event_count,
+    principal_user,
+    APPROX_TOP_COUNT(src_ip, 1)[SAFE_OFFSET(0)].value AS src_ip,
+    CAST(NULL AS STRING) AS host,
+    CAST(NULL AS STRING) AS target_resource,
+    ARRAY_AGG(event_id ORDER BY event_time DESC LIMIT 20) AS sample_event_ids,
+    FORMAT('%d denied calls across %d methods (e.g. %s)', COUNT(*), COUNT(DISTINCT action),
+           STRING_AGG(DISTINCT action, ', ' LIMIT 5)) AS details
+  FROM {events} AS e
+  WHERE event_time BETWEEN @start AND @end
+    AND source_type = 'gcp_audit' AND outcome = 'failure'
+    AND JSON_VALUE(labels, '$.status_code') = '7'
+    AND principal_user IS NOT NULL
+  GROUP BY principal_user
+  HAVING COUNT(*) >= @threshold
+---
+id: gcp-new-admin-principal
+title: First administrative activity by a user in 30 days
+description: |
+  A user changed IAM or infrastructure configuration without having done so in the previous 30 days
+  (dormant or newly compromised account). Runs once the tenant has 7 days of history.
+severity: medium
+every_minutes: 60
+lookback_minutes: 60
+suppress_minutes: 1440
+params: {min_history_days: 7}
+mitre:
+  - {tactic: Initial Access, technique_id: T1078.004, technique: "Valid Accounts: Cloud Accounts"}
+query: |
+  WITH recent AS (
+    SELECT
+      principal_user,
+      MIN(event_time) AS first_seen,
+      MAX(event_time) AS last_seen,
+      COUNT(*) AS event_count,
+      ANY_VALUE(src_ip) AS src_ip,
+      ANY_VALUE(target_resource) AS target_resource,
+      ARRAY_AGG(event_id ORDER BY event_time DESC LIMIT 20) AS sample_event_ids,
+      STRING_AGG(DISTINCT action, ', ' LIMIT 5) AS actions
+    FROM {events} AS e
+    WHERE event_time BETWEEN @start AND @end
+      AND source_type = 'gcp_audit' AND category IN ('iam', 'configuration') AND outcome = 'success'
+      AND principal_user IS NOT NULL AND NOT ENDS_WITH(principal_user, 'gserviceaccount.com')
+      AND NOT STARTS_WITH(principal_user, 'system:')
+    GROUP BY principal_user
+  ),
+  history AS (
+    SELECT principal_user, MIN(event_time) AS oldest
+    FROM {events} AS e
+    WHERE event_time BETWEEN TIMESTAMP_SUB(@start, INTERVAL 30 DAY) AND @start
+      AND source_type = 'gcp_audit' AND category IN ('iam', 'configuration') AND outcome = 'success'
+    GROUP BY principal_user
+  ),
+  coverage AS (
+    SELECT TIMESTAMP_DIFF(@start, MIN(oldest), DAY) AS days FROM history
+  )
+  SELECT
+    r.principal_user AS group_key, r.first_seen, r.last_seen, r.event_count, r.principal_user, r.src_ip,
+    CAST(NULL AS STRING) AS host, r.target_resource, r.sample_event_ids,
+    FORMAT('No admin activity in the previous 30 days; now: %s', r.actions) AS details
+  FROM recent AS r
+  LEFT JOIN history AS h USING (principal_user)
+  CROSS JOIN coverage AS c
+  WHERE h.principal_user IS NULL AND c.days >= @min_history_days
+---
+id: data-exfiltration-volume
+title: Large outbound transfer to the internet
+description: One internal source sent an unusually large volume to public IP addresses (VPC Flow, NGFW traffic logs).
+severity: high
+every_minutes: 5
+lookback_minutes: 15
+suppress_minutes: 240
+params: {threshold_bytes: 5368709120}
+mitre:
+  - {tactic: Exfiltration, technique_id: T1048, technique: Exfiltration Over Alternative Protocol}
+query: |
+  SELECT
+    src_ip AS group_key,
+    MIN(event_time) AS first_seen,
+    MAX(event_time) AS last_seen,
+    COUNT(*) AS event_count,
+    CAST(NULL AS STRING) AS principal_user,
+    src_ip,
+    ANY_VALUE(host) AS host,
+    APPROX_TOP_COUNT(dst_ip, 1)[SAFE_OFFSET(0)].value AS target_resource,
+    ARRAY_AGG(event_id ORDER BY network_bytes DESC LIMIT 20) AS sample_event_ids,
+    FORMAT('%.2f GiB sent to %d public addresses', SUM(network_bytes) / POW(1024, 3), COUNT(DISTINCT dst_ip)) AS details
+  FROM {events} AS e
+  WHERE event_time BETWEEN @start AND @end
+    AND category = 'network' AND network_bytes > 0 AND src_ip IS NOT NULL AND dst_ip IS NOT NULL
+    AND NET.SAFE_IP_FROM_STRING(dst_ip) IS NOT NULL
+    AND NOT (
+      NET.IP_TRUNC(NET.SAFE_IP_FROM_STRING(dst_ip), 8) = NET.IP_FROM_STRING('10.0.0.0')
+      OR NET.IP_TRUNC(NET.SAFE_IP_FROM_STRING(dst_ip), 12) = NET.IP_FROM_STRING('172.16.0.0')
+      OR NET.IP_TRUNC(NET.SAFE_IP_FROM_STRING(dst_ip), 16) = NET.IP_FROM_STRING('192.168.0.0')
+      OR NET.IP_TRUNC(NET.SAFE_IP_FROM_STRING(dst_ip), 10) = NET.IP_FROM_STRING('100.64.0.0')
+    )
+  GROUP BY src_ip
+  HAVING SUM(e.network_bytes) >= @threshold_bytes
+---
+id: gcp-mass-deletion
+title: Mass deletion of cloud resources
+description: One principal deleted many distinct Google Cloud resources in a short window (sabotage / ransom).
+severity: high
+every_minutes: 5
+lookback_minutes: 15
+suppress_minutes: 120
+params: {threshold: 25}
+mitre:
+  - {tactic: Impact, technique_id: T1485, technique: Data Destruction}
+query: |
+  SELECT
+    principal_user AS group_key,
+    MIN(event_time) AS first_seen,
+    MAX(event_time) AS last_seen,
+    COUNT(*) AS event_count,
+    principal_user,
+    ANY_VALUE(src_ip) AS src_ip,
+    CAST(NULL AS STRING) AS host,
+    ANY_VALUE(target_resource) AS target_resource,
+    ARRAY_AGG(event_id ORDER BY event_time DESC LIMIT 20) AS sample_event_ids,
+    FORMAT('%d resources deleted (e.g. %s)', COUNT(DISTINCT target_resource), STRING_AGG(DISTINCT action, ', ' LIMIT 5)) AS details
+  FROM {events} AS e
+  WHERE event_time BETWEEN @start AND @end
+    AND source_type = 'gcp_audit' AND outcome = 'success' AND principal_user IS NOT NULL
+    AND REGEXP_CONTAINS(action, r'(?i)(\.delete|\.Delete[A-Za-z]*|\.destroy|\.purge)$')
+  GROUP BY principal_user
+  HAVING COUNT(DISTINCT e.target_resource) >= @threshold
+---
+id: web-attack-burst
+title: Sustained web attack against a customer load balancer
+description: Cloud Armor denied many requests from one source in a short window (active exploitation attempts).
+severity: medium
+every_minutes: 5
+lookback_minutes: 15
+suppress_minutes: 120
+params: {threshold: 100}
+mitre:
+  - {tactic: Initial Access, technique_id: T1190, technique: Exploit Public-Facing Application}
+query: |
+  SELECT
+    src_ip AS group_key,
+    MIN(event_time) AS first_seen,
+    MAX(event_time) AS last_seen,
+    COUNT(*) AS event_count,
+    CAST(NULL AS STRING) AS principal_user,
+    src_ip,
+    CAST(NULL AS STRING) AS host,
+    APPROX_TOP_COUNT(target_resource, 1)[SAFE_OFFSET(0)].value AS target_resource,
+    ARRAY_AGG(event_id ORDER BY event_time DESC LIMIT 20) AS sample_event_ids,
+    FORMAT('%d requests denied by Cloud Armor', COUNT(*)) AS details
+  FROM {events} AS e
+  WHERE event_time BETWEEN @start AND @end
+    AND source_type = 'gcp_lb' AND JSON_VALUE(labels, '$.armor_outcome') = 'DENY' AND src_ip IS NOT NULL
+  GROUP BY src_ip
+  HAVING COUNT(*) >= @threshold

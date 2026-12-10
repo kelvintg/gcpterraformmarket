@@ -1,104 +1,76 @@
-# SecurityOperationCenter-gcp-tenant-provisioning
+# SecurityOperationCenterFirst platform
 
-Terraform that creates a dedicated (single-tenant) Google Cloud environment for each SecurityOperationCenterFirst customer.
-Each tenant project runs its own copy of the partner-tenant stack from the SecurityOperationCenterFirst platform architecture.
-The step-by-step procedure is SOP-PLT-004 *Single-Tenant Provisioning Runbook*.
+Managed SOC on Google Cloud: one dedicated, CMEK-encrypted Google Cloud project per customer ("tenant"),
+log ingestion from the customer's Google Cloud, on-premises and Microsoft estates, streaming + BigQuery
+correlation + Vertex AI anomaly detection, Gemini-assisted triage, and an analyst portal behind Cloud
+Load Balancing and Cloud Armor. Google AI models only. Any Google Cloud region.
 
 ![SecurityOperationCenterFirst platform architecture: tenancy and location of every component](docs/architecture.png)
 
-| Item | Value |
-| --- | --- |
-| Project per tenant | `customer-<name>-prod` |
-| Billing account | `010C56-DBE422-956EBA` |
-| Folder | `SecurityOperationCenterFirst > Tenants > Production` |
-| Region | Any Google Cloud region the customer selects (default `asia-southeast1`). Cloud Load Balancing, Cloud Armor and Firebase Hosting run on Google's global edge |
-| Ingestion | Cloud Pub/Sub (`raw-logs`, `normalized-events`, `dead-letter`), Cloud Storage raw-log archive, Cloud Logging, Cloud Monitoring |
-| Backend | Cloud Functions 2nd gen `log-normalizer`, Cloud Run `detection-engine` |
-| Storage | Firestore (Native), BigQuery `soc_events` and `soc_detections` |
-| AI/ML | Google models only: Gemini on Vertex AI (`gemini-3.8-flash` for triage and the analyst assistant, `gemini-4-argon` for deep investigations) and the Vertex AI custom-model endpoint `soc-anomaly-detector`. No third-party AI |
-| Frontend | Cloud Run `soc-portal-api`, Firebase Hosting + Authentication |
-| Security | Cloud Armor, global external Application Load Balancer with Google-managed TLS, IAM (one service account per component), Cloud KMS (CMEK) |
-| State | `gs://socfirst-tfstate/tenants/<name>` (project `socfirst-automation`) |
-| Typical time to provision | ~3 hours end to end (Terraform apply ~40 min, release deploy ~40 min) |
+| Layer (diagram) | What runs | Where |
+| --- | --- | --- |
+| Ingestion | Pub/Sub `raw-logs` → `raw-archive` (Cloud Storage subscription, Avro, 90-day retention lock) · Cloud Logging · Cloud Monitoring | `modules/tenant/ingestion.tf`, `observability.tf` |
+| Backend | Cloud Run worker pools `pipeline-normalizer`, `pipeline-detector` · Cloud Functions `correlation-rules`, `anomaly-scoring`, `defender-pull`, `alert-triage`, `landing-loader` | `services/pipeline`, `services/functions`, `backend.tf` |
+| Storage | BigQuery `soc_events.events` (partitioned, clustered, partition filter required) and `soc_detections.alerts` · Firestore (alerts, cases, users, audit; PITR + backups) | `bigquery.tf`, `data.tf` |
+| AI/ML | Gemini on Vertex AI (`gemini-3.8-flash` triage/assistant, `gemini-4-argon` reports) · Vertex AI custom model (IsolationForest per-identity behaviour, weekly retrain) | `libs/socfirst_core/gemini.py`, `ml/anomaly` |
+| Frontend | Cloud Run `soc-portal` (React web app + FastAPI on one origin) · Firebase Authentication (Identity Platform, TOTP MFA) | `services/portal`, `frontend.tf` |
+| Security | Global external Application Load Balancer + Cloud Armor (OWASP CRS, rate limit, adaptive L7 DDoS, optional IP/geo allowlist) · IAM (one SA per component) · Cloud KMS CMEK · org-policy guardrails | `security.tf`, `iam.tf`, `kms.tf`, `bootstrap/` |
 
-Resource IDs keep the short prefix `socfirst` (for example `socfirst-automation`) because GCP project IDs are limited to
-30 characters, which `securityoperationcenterfirst-automation` (39) would exceed.
+Data flows (numbers as in the diagram):
 
-## Regions and AI locations
+1. **Customer Google Cloud** – org-level aggregated Log Router sink → tenant `raw-logs` (cross-project IAM). `modules/customer-log-sink`.
+2. **On-premises** – SecurityOperationCenterFirst Log Collector (`services/collector`) → Pub/Sub / Cloud Storage over HTTPS, Workload Identity Federation (X.509 or OIDC), no keys.
+3. **Microsoft Defender XDR** – `defender-pull` → Graph Security API (Entra ID app; federated credential, no secret).
+4. **SOC analysts** – HTTPS (TLS 1.2+, MODERN policy) → Cloud Load Balancing + Cloud Armor → `soc-portal`.
 
-- `region` can be any Google Cloud region that offers Cloud Run, Cloud Functions, Firestore and BigQuery; `new-tenant.sh`
-  checks Cloud Run availability before generating the tenant. Images are pulled from the `asia`, `europe` or `us`
-  Artifact Registry multi-region nearest that region.
-- Gemini is called on the Vertex AI `global` endpoint by default, so it works for a tenant in any region. For customers
-  that require in-region ML processing, set `gemini_location` to `us`, `eu` or the tenant region (where the model is offered).
-- The Vertex AI custom-model endpoint runs in the tenant region; set `vertex_location` to the nearest Vertex AI region
-  if the tenant region has no Vertex AI prediction.
-
-## Layout
+## Repository layout
 
 ```
-modules/tenant/          The tenant module (one call = one complete tenant)
-  main.tf                Project, billing link, labels, APIs
-  kms.tf                 Key ring + CMEK key, grants to the Cloud Storage and BigQuery service agents
-  ingestion.tf           Pub/Sub topics and push subscription, raw-log bucket
-  backend.tf             Cloud Functions log-normalizer, Cloud Run detection-engine
-  data.tf                Firestore + daily backups, BigQuery datasets, Vertex AI custom-model endpoint
-  frontend.tf            Cloud Run soc-portal-api, Firebase project, web app and Hosting site
-  security.tf            Cloud Armor policy, load balancer, managed certificate, DNS record
-  iam.tf                 Service agents, per-component service accounts, least-privilege bindings, SRE group
-  observability.tf       Log retention, uptime check, detection-backlog alert
-  outputs.tf
-tenants/_template/       Copied for every new tenant by scripts/new-tenant.sh
-tenants/<name>/          One folder per provisioned tenant (own state prefix)
-cloudbuild/              tenant-plan.yaml (PR), tenant-apply.yaml and tenant-release.yaml (manual, approval required)
-scripts/                 new-tenant.sh, deploy-release.sh, validate-tenant.sh
+bootstrap/                 one-time platform setup: folders, automation + shared projects, CI identities, org policies
+modules/tenant/            one module call = one complete tenant (≈220 resources)
+modules/customer-log-sink/ flow 1, applied in the CUSTOMER's organization
+tenants/<name>/            one folder (own state) per customer; tenants/platform.env = bootstrap outputs
+libs/socfirst_core/        shared Python: normalizers, rules engine, alert store, Gemini client, ML features
+  detections/stream/       streaming rules (YAML, each with its own tests)
+  detections/correlation/  BigQuery correlation rules (SQL)
+services/pipeline/         worker pools (normalizer, streaming detector)
+services/functions/        Cloud Functions (correlation, anomaly scoring, Defender pull, Gemini triage, bulk loader)
+services/portal/           analyst portal: api/ (FastAPI) + web/ (React, Vite)
+services/collector/        on-prem log collector (syslog/CEF/TLS/HTTP JSON → Pub/Sub, disk spool)
+ml/anomaly/                weekly anomaly-model trainer (Cloud Run job → Vertex AI Model Registry + endpoint)
+cloudbuild/                release-build, tenant-plan (PR), tenant-apply (manual, approval)
+scripts/                   build-release, new-tenant, tenant-apply, create-portal-admin, validate-tenant, smoke-test
+docs/                      operations, onboarding, security
 ```
 
-## One-time setup
-
-1. In `tenants/_template/terraform.tfvars`, replace every `REPLACE_WITH_*` value (folder ID, SRE group, base domain).
-2. In project `socfirst-shared`: Artifact Registry repository `socfirst` in each of the `asia`, `europe` and `us`
-   multi-regions (images `soc-portal-api`, `detection-engine`), bucket `socfirst-shared-releases` (function sources, portal bundles, model artifacts) and public Cloud DNS zone `socfirst-public` for the base domain.
-3. In project `socfirst-automation`:
-   - Create the state bucket `socfirst-tfstate` (versioning on, uniform access) and the records bucket `socfirst-provisioning-records`.
-   - Enable the APIs `cloudresourcemanager`, `cloudbilling`, `serviceusage`, `iam`, `cloudbuild`, `firebase` and every API listed in `modules/tenant/main.tf`.
-4. Create the service account `tf-tenant-provisioner@socfirst-automation.iam.gserviceaccount.com` and grant it:
-   - On folder `Tenants > Production`: `roles/resourcemanager.projectCreator`, `roles/resourcemanager.projectIamAdmin`,
-     `roles/serviceusage.serviceUsageAdmin`, `roles/firebase.admin`, `roles/run.admin`, `roles/cloudfunctions.admin`,
-     `roles/eventarc.admin`, `roles/pubsub.admin`, `roles/datastore.owner`, `roles/bigquery.admin`, `roles/aiplatform.admin`,
-     `roles/storage.admin`, `roles/cloudkms.admin`, `roles/compute.loadBalancerAdmin`,
-     `roles/compute.securityAdmin`, `roles/monitoring.admin`, `roles/logging.admin`, `roles/iam.serviceAccountAdmin`,
-     `roles/iam.serviceAccountUser`.
-   - On billing account `010C56-DBE422-956EBA`: `roles/billing.user`.
-   - In `socfirst-shared`: `roles/artifactregistry.admin` on the three `socfirst` repositories, `roles/storage.admin` on bucket
-     `socfirst-shared-releases`, `roles/dns.admin` on zone `socfirst-public` (to grant tenant access and add the API record).
-   - On the state and records buckets: `roles/storage.objectAdmin`.
-5. Create the Cloud Build triggers:
+## Quick start
 
 ```bash
-REPO=projects/socfirst-automation/locations/asia-southeast1/connections/github/repositories/SecurityOperationCenter-gcp-tenant-provisioning
-SA=projects/socfirst-automation/serviceAccounts/tf-tenant-provisioner@socfirst-automation.iam.gserviceaccount.com
+# 0. once per organization (Organization Admin + Folder Admin + Org Policy Admin + Billing Admin)
+ORG_ID=<org> BILLING_ACCOUNT=<billing> REGION=asia-east2 bootstrap/seed.sh
+(cd bootstrap && terraform init && terraform apply)
+scripts/platform-env.sh
 
-gcloud builds triggers create github --name=tenant-plan --project=socfirst-automation --repository=$REPO \
-  --pull-request-pattern='^main$' --included-files='tenants/**,modules/**' \
-  --build-config=cloudbuild/tenant-plan.yaml --service-account=$SA
+# 1. build a release (Cloud Build in the shared project; tests run first)
+scripts/build-release.sh 2026.11.3
 
-gcloud builds triggers create manual --name=tenant-apply --project=socfirst-automation --repository=$REPO \
-  --branch=main --build-config=cloudbuild/tenant-apply.yaml --require-approval --service-account=$SA
-
-gcloud builds triggers create manual --name=tenant-release --project=socfirst-automation --repository=$REPO \
-  --branch=main --build-config=cloudbuild/tenant-release.yaml --require-approval --service-account=$SA
+# 2. provision a customer
+scripts/new-tenant.sh acme "Acme Corp" <order-id|direct> <region> 2026.11.3
+#    edit tenants/acme/terraform.tfvars (alert_emails, business_timezone, budget, data sources)
+scripts/tenant-apply.sh acme plan && scripts/tenant-apply.sh acme apply     # ~25 min
+scripts/create-portal-admin.sh acme admin@acme.com
+scripts/validate-tenant.sh acme && scripts/smoke-test.sh acme
 ```
 
-## Provision a tenant (summary)
+Release rollout: bump `release_version` in `tenants/<name>/terraform.tfvars`, open a PR (tenant-plan posts the
+plan), merge, run `tenant-apply`. Releases are immutable (image tags and archives cannot be overwritten).
+
+## Tests
 
 ```bash
-scripts/new-tenant.sh acme "Acme Corp" 8f2c1d7e-4b0a-4c55-9e61-2a7d3b9c0f14 asia-southeast1
-git checkout -b tenant/acme && git add tenants/acme && git commit -m "Add tenant acme" && git push -u origin tenant/acme
-# PR -> tenant-plan posts the plan -> review + merge
-gcloud builds triggers run tenant-apply   --project=socfirst-automation --branch=main --substitutions=_TENANT=acme   # ~40 min
-gcloud builds triggers run tenant-release --project=socfirst-automation --branch=main --substitutions=_TENANT=acme   # ~25 min
-scripts/validate-tenant.sh acme   # includes a Gemini smoke test
+python -m pytest libs/tests services/portal/api/tests     # parsers, every detection rule's own cases, API auth/RBAC/MFA/SQL safety
+(cd services/portal/web && npm ci && npm run typecheck && npm run build)
+terraform -chdir=tenants/_template validate
 ```
 
-Full procedure, timings, validation and rollback: SOP-PLT-004.
+See [docs/operations.md](docs/operations.md), [docs/onboarding.md](docs/onboarding.md) and [docs/security.md](docs/security.md).
